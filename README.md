@@ -102,3 +102,75 @@ The store accepts a branded `AccountId`/`TransactionId` and trusts it. It doesn'
 
 The brand IS the trust contract. A function that takes `AccountId` is documenting "I require a string that has passed validation upstream." Re-checking inside the store would duplicate the regex, couple the store to UUID-shape decisions the rest of the system might revisit (ULIDs? snowflakes?), and blur layer ownership. Equally important — having the store generate ids would force tests to mock `crypto.randomUUID`. Pushing id generation up to the service keeps the store deterministic and trivial to test.
 
+### Architecture decisions — Accounts vertical (service, route, error mapping)
+
+These notes cover the accounts vertical of the build: `AccountService`, the `accountRoutes` plugin, the `mapError` helper, and the wiring inside `buildApp()`. Every decision here was made under one constraint: each layer should be a textbook example of how a request flows from wire → zod → service → store → wire, with each layer doing exactly one job.
+
+#### 1. Idempotent POST: 200 on hit, 201 on create, 409 on mismatch
+
+`POST /accounts` carrying an explicit `id` is idempotent. If the id already exists and the body matches byte-for-byte on `(name, direction, balance-in-cents)`, the route returns **200** with the existing account. If the id exists but the body diverges on any of those three fields, the route returns **409** with `{code: 'DUPLICATE_ID', message: ...}`. Fresh ids (or no id) always return **201**.
+
+The 200/201 distinction is the signal I care about for clients. `200` says "you already did this, nothing changed server-side" — safe retry. `201` says "I just created a record" — first request landed. Conflating them under `201` would let a client lose the "I'm out of sync" signal that a 409 mismatch would otherwise prove.
+
+The 409 path uses `DuplicateIdError`, the same class the store throws on a raw id collision. They produce the same caller remediation ("pick a different id or send the same body"), and a finer-grained `DUPLICATE_ID_MISMATCH` variant would be speculative scope until someone asks for telemetry that needs to disambiguate.
+
+#### 2. Idempotency comparison is byte-for-byte (strict `===`), in cents
+
+Field absence is observably distinct from any explicit value. Originally storing `name: undefined` and retrying with `name: 'Cash'` is a 409, and vice versa. This generalizes the schema's earlier stance that an explicit `null` for `balance` is rejected — finance values must be unambiguous, so retries can't silently "round" two observably different requests into the same one.
+
+The implication for client code: the retry must be byte-equivalent on every field. The implication for our codebase: a client that thought it set a value but didn't will get a 409 instead of a successful no-op, which is the correct failure mode.
+
+Balance is compared as integer **cents**, not USD. Two retries that send `10` and `10.00` both round through `toCents` to `1000`, so they match. This sidesteps the float-equality trap (`0.1 + 0.2 !== 0.3` etc.) without ever having to write an epsilon comparison.
+
+#### 3. Balance default lives in the service, not the schema
+
+`CreateAccountBodySchema` does not default `balance`. If the key is omitted, `parsed.data.balance === undefined`. The service applies the default at the exact line where the business rule lives:
+
+```ts
+const balanceCents = toCents(input.balance ?? 0);
+```
+
+I deliberately did not put `z.number().default(0)` in the schema. The reason is the same as why the schema rejects explicit `null` — the schema's job is to **validate raw wire shape**, not to invent values. Hiding the default inside the schema would mean "the wire DTO has a default" — true at runtime, but invisible at the call site that actually applies it. Putting the default in the service keeps the line of code that owns it visible in the request flow.
+
+#### 4. `toCents`'s `RangeError` is defense-in-depth, not unreachable
+
+`toCents(usd)` throws `RangeError` on `Infinity`, `NaN`, or values outside safe-integer range. The schema's `.finite()` guard makes this unreachable on the HTTP path *today*. I left the throw in anyway because:
+
+- The transactions vertical will perform arithmetic — balance updates from `applyBatch` — and the intermediate values pass through `toCents` *without* going through the route schema. Keeping the throw makes `toCents`'s preconditions honest at every call site, not just from-HTTP ones.
+- The cost is zero — it's a guard the function already has.
+- Removing it would mean "this only works when called from HTTP," which is a weaker contract than "this validates its own input."
+
+The HTTP path doesn't need a test for this throw because the schema already prevents it. The unit-level coverage lives in `money.test.ts`.
+
+#### 5. Per-route `try/catch` over `app.setErrorHandler`
+
+`POST /accounts` wraps the `service.create` call in a `try/catch` that delegates to `mapError(reply, err)`. There is no global `setErrorHandler`. Three reasons:
+
+- **The failure surface is visible at the route.** Looking at the handler tells you which exceptions it catches and how they map to HTTP. A global handler would hide that contract.
+- **It doesn't compete with `@fastify/sensible`.** Validation failures use `reply.badRequest()` directly; only domain throws flow through `mapError`. A global handler would have to disambiguate sensible's HTTP-error class, Fastify's own schema-validation errors, our `DomainError` subclasses, and unknowns — a discriminator I'd rather not write yet.
+- **It reserves `setErrorHandler` for true cross-cutting concerns** (request-id propagation, audit logging, top-level 5xx pretty-printing) that would otherwise have to share the handler with domain mapping.
+
+The tradeoff is one `try/catch` per write route. There are two write routes in the entire system. Acceptable.
+
+#### 6. Two error-response channels, by design
+
+Validation 4xx responses use `@fastify/sensible`'s shape:
+
+```json
+{ "statusCode": 400, "error": "Bad Request", "message": "..." }
+```
+
+Domain-error responses use `mapError`'s shape:
+
+```json
+{ "code": "DUPLICATE_ID", "message": "..." }
+```
+
+These are intentionally different. Validation errors describe **the request** ("you sent something malformed"); domain errors describe **the system state** ("the system can't honor this otherwise-well-formed request"). Forcing both into the same envelope would either lose the validation message detail or invent fake `code` strings for sensible's family of HTTP errors. The two channels are separate because the things they describe are separate.
+
+The 400 messages are surfaced through `parsed.error.issues[0]?.message ?? 'invalid body'`. The schema already curates these messages (`amount must be positive`, `must be a UUID v4`, …) — passing them through to the client makes the API self-documenting under `curl` without adding any schema-introspection endpoint.
+
+#### 7. Same-reference returns on idempotent hit
+
+On an idempotent match, `AccountService.create` returns the same `Account` reference the store currently holds — not a clone. This is consistent with the store's "no defensive clone" stance. The wire is *not* exposed to the stored object: `accountToWire(account)` allocates a fresh DTO on every response, so a client that mutates its response object can't reach back into the store. The identity is preserved across the boundary where it matters (tests assert `toBe` on consecutive idempotent hits) and broken at the boundary where it would be unsafe (the wire layer).
+

@@ -15,6 +15,7 @@ Fastify 5 + TypeScript 5 (strict, `noUncheckedIndexedAccess`, `noImplicitOverrid
 - `noUncheckedIndexedAccess`: `arr[i]` is `T | undefined`; guard before use or chain `.map()` instead.
 - `noImplicitOverride`: class fields/methods that override a base require `override`.
 - No `any`, no blanket eslint-disable. Single `as Brand` cast is allowed once the value is validated.
+- Route tests: type `inject({...})` body args as `object` (or stricter). Typing as `unknown` collapses the overload to `void & Promise<Response> & Chain` and `.statusCode` / `.json()` break.
 
 ## Domain conventions
 - Money: integer cents internally (`Cents` brand from `src/domain/money.ts`); USD on the wire.
@@ -43,3 +44,14 @@ Fastify 5 + TypeScript 5 (strict, `noUncheckedIndexedAccess`, `noImplicitOverrid
 - `InMemoryAccountStore.applyBatch` is **two-phase** (validate every id, then write every entry). Do not collapse into a single loop — it is the all-or-nothing invariant the transaction service depends on.
 - Stores return same-reference values from `get()` (no defensive clone or `Object.freeze`); `readonly` types are the runtime trust contract. If untrusted callers are ever introduced, freeze inside `create` and the `applyBatch` commit loop.
 - No `list` / `delete` / `update` / `reset` methods. Test isolation = fresh `new InMemory…Store()` per test.
+
+## HTTP error channels (do NOT unify)
+- Validation 4xx → `reply.badRequest()` / `reply.notFound()` from `@fastify/sensible`, body `{statusCode, error, message}`.
+- Domain throws → `mapError(reply, err)` via per-route try/catch around the service call, body `{code, message}` with `err.httpStatus`. Non-`DomainError` is rethrown to Fastify's default 500.
+- No global `app.setErrorHandler` — keep per-route. `mapError` lives at `src/routes/error-mapper.ts`.
+
+## Idempotent POST contract
+- Same id + byte-equivalent body → 200 + existing record (NOT 201).
+- Same id + ANY observable field differs → throw `DuplicateIdError(resource, id)` → 409 `{code: 'DUPLICATE_ID', ...}`.
+- Money fields compared in **cents** (post-`toCents`), not USD. Field absence (`name: undefined`) is distinct from any explicit value — strict `===`.
+- Idempotency lives in the service, not the route or the store. The store's `create` still throws on raw collisions; the service must short-circuit before reaching it on a match.
