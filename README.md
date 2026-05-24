@@ -1,7 +1,7 @@
 # Take Home Technical Thought Process
 
 
-### Getting Started
+### Project Start
 
 Current Time: 2:40PM, May 24th, 2026
 
@@ -31,4 +31,21 @@ It was for 2 reasons I chose Fastify over express. 1. Fastify comes out of the b
 
 ### Why PNPM vs NPM
 
-I used `yarn` for many years. It was beautiful. It had some many useful features that npm did not have at the time... Then I was introduced to pnpm for monorepo development (workspaces) and it made my life so much better. Currently at Prahsys we do not use monorepos, but it's my go to dependency manager for any project. 
+I used `yarn` for many years. It was beautiful. It had some many useful features that npm did not have at the time... Then I was introduced to pnpm for monorepo development (workspaces) and it made my life so much better. Currently at Prahsys we do not use monorepos, but it's my go to dependency manager for any project.
+
+### Architecture decisions — Domain primitives & schemas
+
+These are decisions I made while laying down the foundation layer (`src/domain/*` + `src/routes/schemas.ts`). Both are deliberate departures from "loose" JSON conventions, made because we are working on a ledger and ambiguity at the API boundary is what causes accounting incidents.
+
+#### 1. `balance` is optional, but `null` is rejected
+
+In `CreateAccountBodySchema`, `balance` is declared with `.optional()` — callers can omit the key when they want the system to apply a default (`0`). However an *explicit* `null` value will fail validation (zod's `.number()` rejects `null`), and any non-number type is rejected by the schema as well.
+
+**Why:** finance values should be unambiguous at the boundary. There are exactly two semantics worth supporting: "I did not set a value" (omit the key) and "I set the value to X" (provide a number). `null` is a third state that conveys nothing useful and historically causes bugs where callers send `{"balance": null}` and a downstream layer silently coerces it to `0`. We reject it at the door so the caller has to be intentional about what they meant. The actual `0` default is applied at the route/service layer — *not* hidden inside the schema — so the defaulting is visible in the code path that handles the request.
+
+#### 2. Wire DTOs always emit `null`, never `undefined`
+
+`accountToWire` / `transactionToWire` coalesce a domain `name: string | undefined` into a wire `name: string | null`. The response JSON always contains the `name` key, with the value being either a string or `null`.
+
+**Why:** API contracts should have a stable shape. If the helper returned `{ name: undefined, ... }`, `JSON.stringify` would silently drop the key, so clients see `name` sometimes present and sometimes absent depending on whether the account has been labeled. That kind of variability is the root cause of brittle client-side checks (`if (account.name !== undefined)` vs `if ('name' in account)` vs `if (account.name)`). Always emitting `null` for "no value set" removes the ambiguity: the field is always there, and `null` is the canonical "unset" signal. Even when the incoming request had no `name` field (the domain object holds `undefined`), the outgoing response normalizes it to `null`.
+
