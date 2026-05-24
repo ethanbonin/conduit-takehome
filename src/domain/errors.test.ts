@@ -7,6 +7,7 @@ import {
   EmptyEntriesError,
   NegativeBalanceError,
   UnbalancedTransactionError,
+  UnknownAccountInBatchError,
 } from './errors.js';
 
 describe('AccountNotFoundError', () => {
@@ -70,6 +71,18 @@ describe('EmptyEntriesError', () => {
   it('extends DomainError', () => expect(err).toBeInstanceOf(DomainError));
 });
 
+describe('UnknownAccountInBatchError', () => {
+  const err = new UnknownAccountInBatchError('acc-3');
+  it('has code UNKNOWN_ACCOUNT_IN_BATCH', () =>
+    expect(err.code).toBe('UNKNOWN_ACCOUNT_IN_BATCH'));
+  it('has httpStatus 500', () => expect(err.httpStatus).toBe(500));
+  it('has name UnknownAccountInBatchError', () =>
+    expect(err.name).toBe('UnknownAccountInBatchError'));
+  it('carries accountId', () => expect(err.accountId).toBe('acc-3'));
+  it('extends DomainError', () => expect(err).toBeInstanceOf(DomainError));
+  it('puts the id in the message', () => expect(err.message).toContain('acc-3'));
+});
+
 describe('DomainErrorInstance (discriminated union)', () => {
   // Exhaustive narrowing — TS forces a case per code; missing case = compile error.
   const summarize = (e: DomainErrorInstance): string => {
@@ -84,6 +97,8 @@ describe('DomainErrorInstance (discriminated union)', () => {
         return `neg:${e.accountId}:${e.projectedCents}`;
       case 'EMPTY_ENTRIES':
         return 'empty';
+      case 'UNKNOWN_ACCOUNT_IN_BATCH':
+        return `batch-unknown:${e.accountId}`;
     }
   };
 
@@ -101,5 +116,8 @@ describe('DomainErrorInstance (discriminated union)', () => {
   });
   it('narrows EmptyEntriesError', () => {
     expect(summarize(new EmptyEntriesError())).toBe('empty');
+  });
+  it('narrows UnknownAccountInBatchError', () => {
+    expect(summarize(new UnknownAccountInBatchError('a'))).toBe('batch-unknown:a');
   });
 });

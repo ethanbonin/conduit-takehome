@@ -19,7 +19,8 @@ Fastify 5 + TypeScript 5 (strict, `noUncheckedIndexedAccess`, `noImplicitOverrid
 ## Domain conventions
 - Money: integer cents internally (`Cents` brand from `src/domain/money.ts`); USD on the wire.
 - Branded ids: `AccountId`, `TransactionId`, `EntryId` (`string & { readonly __brand: ... }`).
-- Errors: extend `DomainError` (`src/domain/errors.ts`); each subclass exports `code` + `httpStatus` as `as const`. Use the `DomainErrorInstance` union for exhaustive switches.
+- Errors: extend `DomainError` (`src/domain/errors.ts`); each subclass exports `code` + `httpStatus` as `as const`. `DomainError` is the *expected-exception channel*, not 4xx-only — 5xx programmer errors (e.g. `UnknownAccountInBatchError`, status 500) belong here too. The handler discriminates on `httpStatus`.
+- Adding a variant to `DomainErrorInstance` requires a matching `case` in the exhaustive switch in `errors.test.ts` — without it, TS fails with "function lacks ending return statement" in the test file, not the source.
 
 ## Wire / schema conventions
 - snake_case ONLY for `account_id` on the wire; everything else camelCase.
@@ -36,3 +37,9 @@ Fastify 5 + TypeScript 5 (strict, `noUncheckedIndexedAccess`, `noImplicitOverrid
 - Use `Object.is(x, 0)` to distinguish `-0` (`===` collapses them).
 - Use `Object.keys(obj).not.toContain('key')` instead of `'key' in obj` for transform-drop assertions.
 - Coverage thresholds (80% lines/functions/branches/statements) are enforced in `vitest.config.ts` — don't lower them; add tests.
+- Round-tripping `name: undefined` (or any `T | undefined` field) in tests: avoid JS default params (`name = 'x'`) — defaults fire on *explicit* `undefined`, masking the exact case under test. Make the param required, or use a sentinel.
+
+## Store conventions
+- `InMemoryAccountStore.applyBatch` is **two-phase** (validate every id, then write every entry). Do not collapse into a single loop — it is the all-or-nothing invariant the transaction service depends on.
+- Stores return same-reference values from `get()` (no defensive clone or `Object.freeze`); `readonly` types are the runtime trust contract. If untrusted callers are ever introduced, freeze inside `create` and the `applyBatch` commit loop.
+- No `list` / `delete` / `update` / `reset` methods. Test isolation = fresh `new InMemory…Store()` per test.

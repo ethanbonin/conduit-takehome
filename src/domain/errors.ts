@@ -62,9 +62,26 @@ export class EmptyEntriesError extends DomainError {
   }
 }
 
+// Thrown by `AccountStore.applyBatch` when a precondition is violated — the
+// store was asked to update an id it doesn't have. This is a logic bug in the
+// caller (the service is expected to look up existence first), and it lives in
+// the DomainError union deliberately: DomainError is the uniform expected-
+// exception channel, not a "4xx-only" namespace. httpStatus 500 keeps it out
+// of the user-facing surface while still flowing through the same handler.
+export class UnknownAccountInBatchError extends DomainError {
+  override readonly name = 'UnknownAccountInBatchError';
+  readonly code = 'UNKNOWN_ACCOUNT_IN_BATCH' as const;
+  readonly httpStatus = 500 as const;
+
+  constructor(public readonly accountId: string) {
+    super(`applyBatch: unknown account id ${accountId}`);
+  }
+}
+
 export type DomainErrorInstance =
   | AccountNotFoundError
   | DuplicateIdError
   | UnbalancedTransactionError
   | NegativeBalanceError
-  | EmptyEntriesError;
+  | EmptyEntriesError
+  | UnknownAccountInBatchError;
