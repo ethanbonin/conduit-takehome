@@ -47,6 +47,11 @@ Fastify 5 + TypeScript 5 (strict, `noUncheckedIndexedAccess`, `noImplicitOverrid
 - Stores return same-reference values from `get()` (no defensive clone or `Object.freeze`); `readonly` types are the runtime trust contract. If untrusted callers are ever introduced, freeze inside `create` and the `applyBatch` commit loop.
 - No `list` / `delete` / `update` / `reset` methods. Test isolation = fresh `new InMemory…Store()` per test.
 
+## CI
+- `.github/workflows/ci.yml` runs `pnpm lint → pnpm test:coverage → pnpm build` on push to `main` only (no PR trigger).
+- CI fails if coverage drops below the 80% thresholds OR if `tsc` reports any error. Match locally with the `verify-code-changes` skill before merging.
+- `pnpm install` in CI is implicitly `--frozen-lockfile` (pnpm detects `CI=true`). A `package.json` change without a committed `pnpm-lock.yaml` update will pass locally but fail at the install step in CI.
+
 ## HTTP response envelope (unified)
 - EVERY response (2xx, 4xx, 5xx) uses the same shape: `{ success: boolean, statusCode: number, message: string, data: T | null }`. Helpers live in `src/routes/response.ts`: `successReply(reply, code, data, message?)` and `errorReply(reply, code, message)`.
 - Success responses: `data` carries the wire DTO (e.g. `accountToWire(...)`); `message` defaults to `'Created'` (201), `'OK'` (200), or `'HTTP <code>'` for anything else.
