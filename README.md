@@ -461,6 +461,342 @@ I left a code comment on the commit region in `transaction-service.ts` flagging 
 
 That's intentional. If a future developer learns one route, they've learned them all. There's no `transactionRoutes`-specific middleware, no special `setErrorHandler`, no per-route schema validation hook. The route layer in this codebase is "translate between wire and service, and nothing else." Anything more would be a place for behavior to drift between routes.
 
+## Architecture diagram — Request / response lifecycle
+
+The diagram below traces a single `POST /transactions` from raw bytes on the wire,
+through every layer of the system, and back out as a serialized JSON envelope. Each
+box names the file that owns the work, so the diagram doubles as a navigation map
+for the codebase. The error-path overlay underneath enumerates every status code
+the API can emit and the layer that originates it.
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                         HTTP CLIENT (curl / SDK / browser)                   │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │
+                                      │  POST /transactions
+                                      │  Content-Type: application/json
+                                      │  {
+                                      │    "id":   "55555555-5555-4555-8555-...",
+                                      │    "name": "first sale",
+                                      │    "entries": [
+                                      │      { "direction": "debit",
+                                      │        "account_id": "11111111-...",
+                                      │        "amount": 100.00 },
+                                      │      { "direction": "credit",
+                                      │        "account_id": "22222222-...",
+                                      │        "amount": 100.00 }
+                                      │    ]
+                                      │  }
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ FASTIFY BOOTSTRAP                                       src/app.ts (buildApp)│
+│   • @fastify/sensible registered (kept for parity; helpers not used on wire) │
+│   • healthRoutes + accountRoutes + transactionRoutes mounted                 │
+│   • InMemoryAccountStore + InMemoryTransactionStore instantiated ONCE,       │
+│     injected into route plugins via fastify options                          │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │  request dispatched to handler
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ ROUTE HANDLER                              src/routes/transactions.ts        │
+│   POST /transactions                                                         │
+│     1. parsed = CreateTransactionBodySchema.safeParse(request.body)          │
+│     2. if (!parsed.success) → errorReply(reply, 400, issues[0]?.message)     │
+│     3. try { result = service.create(parsed.data) }                          │
+│        catch (err) { return mapError(reply, err) }                           │
+│     4. return successReply(reply, result.created ? 201 : 200,                │
+│                            transactionToWire(result.transaction))            │
+│                                                                              │
+│   The route is intentionally dumb glue. No business logic lives here.        │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │  raw JSON body
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ ZOD SCHEMA LAYER                                  src/routes/schemas.ts      │
+│                                                                              │
+│   CreateTransactionBodySchema = z.object({                                   │
+│     id:      uuidV4.optional(),       // v4 regex; rejects v1/v3/v5          │
+│     name:    z.string().min(1).max(200).optional(),                          │
+│     entries: z.array(EntryInputSchema).min(1),                               │
+│   })                                                                         │
+│   .strict()                           // unknown top-level keys → reject     │
+│   .refine(uniqueEntryIdsIfPresent, ...);                                     │
+│                                                                              │
+│   For each entry: EntryInputSchema                                           │
+│   ┌────────────────────────────────────────────────────────────────────┐    │
+│   │  RAW INPUT             .strict() CHECKS              .transform()  │    │
+│   │  ────────────────  ─────────────────────────   ──────────────────  │    │
+│   │  id?:        v4    Unknown keys rejected       account_id          │    │
+│   │  direction:  enum  BEFORE rename, so the       renamed to          │    │
+│   │  account_id: v4    post-rename name            accountId           │    │
+│   │  amount:     USD   `accountId` is also         (snake → camel)     │    │
+│   │              ≤2dp  unknown if a caller sends                       │    │
+│   │              >0    it on the wire              amount STAYS in USD │    │
+│   │                                                (cents conversion   │    │
+│   │                                                 is the service's   │    │
+│   │                                                 job — schema-      │    │
+│   │                                                 layer keeps raw    │    │
+│   │                                                 wire types)        │    │
+│   └────────────────────────────────────────────────────────────────────┘    │
+│                                                                              │
+│   Top-level .refine: entry ids that ARE present must be unique;              │
+│   omitted ids are NOT auto-generated here — the service stamps fresh         │
+│   UUIDs at the materialize step.                                             │
+│                                                                              │
+│   On failure: parsed.error.issues[0].message is propagated to the            │
+│   client verbatim (e.g. "amount must be positive", "must be a UUID v4").     │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │  parsed.data (camelCase, amount in USD)
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ SERVICE LAYER                       src/services/transaction-service.ts      │
+│                                                                              │
+│   ┌── 1. ASSIGN ID ──────────────────────────────────────────────────────┐  │
+│   │   id = (input.id ?? randomUUID()) as TransactionId                   │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+│   ┌── 2. MATERIALIZE (single USD → Cents seam) ──────────────────────────┐  │
+│   │   entries = input.entries.map(e => ({                                │  │
+│   │     id:        (e.id ?? randomUUID()) as EntryId,                    │  │
+│   │     direction: e.direction,                                          │  │
+│   │     accountId: e.accountId as AccountId,                             │  │
+│   │     amount:    toCents(e.amount),  ← src/domain/money.ts             │  │
+│   │   }))                                                                │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+│   ┌── 3. IDEMPOTENCY (runs BEFORE invariant checks — see §3 above) ─────┐  │
+│   │   existing = transactions.get(id)                                    │  │
+│   │     • existing && canonicalEqual(existing, candidate)                │  │
+│   │           → return { transaction: existing, created: false }   200   │  │
+│   │     • existing && !canonicalEqual(existing, candidate)               │  │
+│   │           → throw DuplicateIdError('transaction', id)          409   │  │
+│   │                                                                      │  │
+│   │   canonicalEqual ignores entry IDs by design:                        │  │
+│   │     key(e) = `${direction}|${accountId}|${amountCents}`              │  │
+│   │     existing.entries.map(key).sort()                                 │  │
+│   │       === candidate.entries.map(key).sort()                          │  │
+│   │     && existing.name === candidate.name                              │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+│   ┌── 4. BALANCE CHECK ─────────────────────────────────────────────────┐  │
+│   │   { debit, credit } = sumByDirection(entries)                        │  │
+│   │     debit !== credit → throw UnbalancedTransactionError        422   │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+│   ┌── 5. FOLD with read-through (working ?? store) ─────────────────────┐  │
+│   │   working = new Map<AccountId, Account>()                            │  │
+│   │   for (entry of entries) {                                           │  │
+│   │     current = working.get(entry.accountId)                           │  │
+│   │            ?? accounts.get(entry.accountId)                          │  │
+│   │     if (!current) throw AccountNotFoundError(...)              422   │  │
+│   │     working.set(entry.accountId,                                     │  │
+│   │       applyEntryToAccount(current, entry.direction, entry.amount))   │  │
+│   │   }                                                                  │  │
+│   │   (read-through ensures N>2 entries against the same account fold    │  │
+│   │    against the running balance, not the store's stale snapshot)      │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+│   ┌── 6. NON-NEGATIVE CHECK on projected balances ──────────────────────┐  │
+│   │   for (account of working.values()) {                                │  │
+│   │     if (account.balance < 0) throw NegativeBalanceError(...)   422   │  │
+│   │   }                                                                  │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+│   ┌── 7. COMMIT (NO `await` between steps 5–7 — see §6 above) ──────────┐  │
+│   │   accounts.applyBatch(working)        // two-phase, all-or-nothing   │  │
+│   │   transactions.create(candidate)                                     │  │
+│   │   return { transaction, created: true }                        201   │  │
+│   └──────────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │  same-reference Transaction (no clone)
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ STORE LAYER                          src/stores/account-store.ts             │
+│                                      src/stores/transaction-store.ts         │
+│                                                                              │
+│   InMemoryAccountStore.applyBatch(updates: ReadonlyMap<AccountId, Account>): │
+│   ┌────────────────────────────────────────────────────────────────────┐    │
+│   │  PHASE 1 (validate)   for (id of updates.keys())                   │    │
+│   │                         if (!#accounts.has(id))                    │    │
+│   │                            throw UnknownAccountInBatchError  500   │    │
+│   │                                                                    │    │
+│   │  PHASE 2 (commit)     for ([id, next] of updates)                  │    │
+│   │                         #accounts.set(id, next)                    │    │
+│   └────────────────────────────────────────────────────────────────────┘    │
+│   If phase 1 throws, phase 2 never runs — the store is byte-identical to     │
+│   its pre-call state. This is the in-memory analogue of a DB transaction;    │
+│   the service relies on it for double-entry atomicity.                       │
+│                                                                              │
+│   InMemoryTransactionStore.create(transaction):                              │
+│     if (#transactions.has(transaction.id)) throw DuplicateIdError      409   │
+│     #transactions.set(transaction.id, transaction)                           │
+│   (the service's idempotency check at step 3 above should fire first;        │
+│   this throw is defense-in-depth, not the primary 409 path.)                 │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │  Transaction (Cents internal, camelCase)
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ WIRE DTO CONVERSION                              src/routes/schemas.ts       │
+│                                                                              │
+│   transactionToWire(t: Transaction): WireTransaction {                       │
+│     return {                                                                 │
+│       id:      t.id,                                                         │
+│       name:    t.name ?? null,        ← undefined → null  (JSON key          │
+│                                          stability — JSON.stringify drops    │
+│                                          undefined keys, so always emit a    │
+│                                          canonical "unset" signal)           │
+│       entries: t.entries.map(e => ({                                         │
+│         id:         e.id,                                                    │
+│         direction:  e.direction,                                             │
+│         account_id: e.accountId,      ← camelCase → snake_case  (the ONLY    │
+│                                          snake_case field on the wire;       │
+│                                          everything else stays camelCase)    │
+│         amount:     fromCents(e.amount),  ← Cents → USD  (divide by 100;     │
+│                                              float at the boundary,          │
+│                                              integer cents internally)       │
+│       })),                                                                   │
+│     };                                                                       │
+│   }                                                                          │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │  WireTransaction (USD, snake_case for
+                                      │                   account_id only)
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ RESPONSE ENVELOPE                                src/routes/response.ts      │
+│                                                                              │
+│   successReply<T>(reply, statusCode, data, message?):                        │
+│     body = {                                                                 │
+│       success:    true,                                                      │
+│       statusCode: statusCode,                                                │
+│       message:    message ?? DEFAULTS[statusCode] ?? `HTTP ${statusCode}`,   │
+│       data:       data,                                                      │
+│     }                                                                        │
+│     return reply.code(statusCode).send(body)                                 │
+│                                                                              │
+│   DEFAULTS: { 200: 'OK', 201: 'Created', 204: 'No Content' }                 │
+│                                                                              │
+│   errorReply(reply, statusCode, message):                                    │
+│     body = {                                                                 │
+│       success:    false,                                                     │
+│       statusCode: statusCode,                                                │
+│       message:    message,                                                   │
+│       data:       null,                                                      │
+│     }                                                                        │
+│     return reply.code(statusCode).send(body)                                 │
+│                                                                              │
+│   Every 2xx, 4xx, and 5xx response goes through one of these two helpers.    │
+│   No route calls reply.send(rawObject) directly — the envelope is enforced   │
+│   by the only-two-helpers rule.                                              │
+└─────────────────────────────────────┬────────────────────────────────────────┘
+                                      │
+                                      │  HTTP/1.1 201 Created
+                                      │  Content-Type: application/json
+                                      │  {
+                                      │    "success":    true,
+                                      │    "statusCode": 201,
+                                      │    "message":    "Created",
+                                      │    "data": {
+                                      │      "id":   "55555555-5555-4555-...",
+                                      │      "name": "first sale",
+                                      │      "entries": [
+                                      │        { "id":         "...",
+                                      │          "direction":  "debit",
+                                      │          "account_id": "11111111-...",
+                                      │          "amount":     100 },
+                                      │        { "id":         "...",
+                                      │          "direction":  "credit",
+                                      │          "account_id": "22222222-...",
+                                      │          "amount":     100 }
+                                      │      ]
+                                      │    }
+                                      │  }
+                                      ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                       HTTP CLIENT receives unified envelope                  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Error-path overlay
+
+Every non-2xx response converges through the same two helpers (`errorReply`
+directly for 400s caught at the route, or `mapError` → `errorReply` for any
+exception thrown deeper in the stack). The table below enumerates every status
+code the API emits, the layer that originates it, and how it reaches the wire.
+
+```
+┌──────┬──────────────────────────────┬───────────┬────────────────────────────┐
+│ CODE │ ERROR                        │ ORIGIN    │ HOW IT REACHES THE WIRE    │
+├──────┼──────────────────────────────┼───────────┼────────────────────────────┤
+│ 400  │ Zod validation failure       │ Route     │ errorReply(400, issue.msg) │
+│ 404  │ Account not found by id      │ Route     │ errorReply(404, msg)       │
+│      │   (GET /accounts/:id only)   │           │   — direct, not a throw    │
+│ 409  │ DuplicateIdError             │ Service   │ throw → mapError → 409     │
+│      │   (account or transaction —  │           │                            │
+│      │    same id + divergent body) │           │                            │
+│ 422  │ AccountNotFoundError         │ Service   │ throw → mapError → 422     │
+│      │   (entry references missing  │           │                            │
+│      │    account on POST /txns)    │           │                            │
+│ 422  │ UnbalancedTransactionError   │ Service   │ throw → mapError → 422     │
+│      │   (debits ≠ credits in cents)│           │                            │
+│ 422  │ NegativeBalanceError         │ Service   │ throw → mapError → 422     │
+│      │   (projected balance < 0     │           │                            │
+│      │    after fold)               │           │                            │
+│ 500  │ UnknownAccountInBatchError   │ Store     │ throw → mapError → 500     │
+│      │   (service skipped existence │           │   — programmer error,      │
+│      │    check; should not occur)  │           │     NOT a client error     │
+│ 500  │ Any non-DomainError          │ Anywhere  │ reply.log.error(err, ...); │
+│      │   (TypeError, OOM, …)        │           │   errorReply(500,          │
+│      │                              │           │     'Internal Server       │
+│      │                              │           │     Error')                │
+└──────┴──────────────────────────────┴───────────┴────────────────────────────┘
+
+mapError discriminator   src/routes/error-mapper.ts
+  if (err instanceof DomainError)
+    return errorReply(reply, err.httpStatus, err.message)
+  reply.log.error(err, 'unexpected error in route handler')
+  return errorReply(reply, 500, 'Internal Server Error')
+
+No global app.setErrorHandler. mapError is invoked per-route from each
+handler's try/catch — the failure surface stays visible at the call site.
+
+No `code` field on the wire. Clients discriminate on `statusCode` (HTTP
+semantics) and `message` (human-readable detail). The two 422s that share a
+status are distinguished by their message strings.
+```
+
+### Three-state idempotency outcome
+
+`POST /accounts` and `POST /transactions` are both idempotent on the caller's
+`id`. The state machine below shows the three possible outcomes for a retry
+and how the service discriminates them.
+
+```
+                      Incoming POST with id = X
+                                │
+                                ▼
+                  ┌─────────────────────────────┐
+                  │ existing = store.get(X)     │
+                  └─────────────────────────────┘
+                                │
+              ┌─────────────────┼─────────────────┐
+              │                 │                 │
+              ▼                 ▼                 ▼
+       existing is        existing exists    existing exists
+       undefined          canonical EQUAL    canonical DIFF
+              │                 │                 │
+              ▼                 ▼                 ▼
+       store.create()     return existing    throw DuplicateIdError
+       commit fold        no writes          no writes
+       store.set()        no fold            no fold
+              │                 │                 │
+              ▼                 ▼                 ▼
+       201 Created        200 OK             409 Conflict
+       data: <new>        data: <existing>   data: null
+```
+
+The 200/201 split is the signal clients need to detect "I am out of sync" vs
+"my retry was absorbed as a no-op". Conflating both under 201 would mask
+duplicate-id mismatches; conflating both under 200 would hide first-write
+confirmations. The 409 path tells the client they reused an id with a
+different payload — actionable in a way that 422 would not be, which is why
+idempotency is checked BEFORE balance/account-existence invariants (see
+*Architecture decisions — Transactions vertical → §3*).
+
 ## Future Work / Production Migration Path
 
 When this becomes real infrastructure, the in-memory model goes away. Here's what changes and what doesn't.
@@ -478,3 +814,61 @@ When this becomes real infrastructure, the in-memory model goes away. Here's wha
 **Audit log.** Ledgers don't UPDATE or DELETE transactions; corrections are new offsetting transactions. So we don't need a soft-delete flag or an `updated_at` column on transactions. We *do* need an append-only `transaction_events` table or write-ahead log if regulatory audit is in scope. That's additive — new store, new write-through call, no change to the existing service shape.
 
 **What I'd NOT do prematurely.** I would not build a generic `LedgerRepository` façade, an `IUnitOfWork` interface, or a CQRS split before there's a second write path that actually needs it. The current layering — store interface, service, route — is intentionally flat. The DB migration above doesn't require any new abstractions; it requires swapping concrete classes behind interfaces that already exist. The minute the second write path appears (refunds? cross-account transfers with a different invariant set?), the abstraction will draw itself.
+
+**TODO — Multi-currency support.** Today every value is implicitly USD. The migration is a domain-model change with cascading effects across schema, service, and wire:
+
+- Add `currency: Currency` (an ISO 4217 brand — `'USD' | 'EUR' | 'JPY' | …`) to `Account` and to every `Entry`. Default historical rows to `'USD'` on the migration cutover.
+- New invariant in `TransactionService.create`: every entry's currency must match its target account's currency. Cross-currency transactions are not silently allowed — they require an explicit FX leg (debit USD account, credit EUR account, with a rate-locked intermediate that I'd build out as its own vertical later, not bolted onto the existing service).
+- Parameterize the `Cents` brand by currency: `Cents<'USD'>` vs `Cents<'EUR'>` so the type system catches `addCents(usd, eur)` at compile time. The existing `addCents` / `subCents` helpers stay, they just become generic over the currency parameter.
+- The minor-unit exponent isn't always 2. USD/EUR are 2dp; JPY/KRW are 0dp; BHD/KWD are 3dp. The schema and `toCents` need a per-currency exponent table — encoded once, keyed off the ISO code, and validated at the boundary so JPY can't sneak in a fractional `amount`.
+- Wire DTOs add `currency` to `Account` and to each entry. URLs are unchanged; the resource shape grows.
+- I'd keep "one currency per account" rather than multi-currency wallets. Wallets are a higher-level concept that compose multiple single-currency accounts — they don't belong at the ledger primitive layer.
+
+**TODO — Additional endpoints (accounts and transactions).** The current API is two writes and one read. Production needs the full surface, and some endpoints are deliberately omitted because of ledger semantics:
+
+Accounts:
+- `GET /accounts` — list with cursor pagination, filter by `direction` and (once #1 lands) `currency`.
+- `GET /accounts/:id/balance` — point-in-time projection. Eventually accepts `?as_of=<iso>` once temporal queries are in scope.
+- `GET /accounts/:id/transactions` — paginated history of entries touching this account.
+- `PATCH /accounts/:id` — **rename only**. `direction` is immutable (flipping it would invert the sign convention on every historical entry — that's a data corruption event, not a rename). `balance` is not mutable from this endpoint either — balances change exclusively via transactions, by design.
+- No `DELETE /accounts/:id`. Ledger accounts are referentially load-bearing — deleting orphans historical entries. "Closing" an account is a `status: 'closed'` state flag that blocks new entries; the row stays.
+
+Transactions:
+- `GET /transactions` — list with pagination, filter by account id, date range, transaction name.
+- `GET /transactions/:id` — fetch single.
+- `POST /transactions/:id/reverse` — emit an offsetting transaction whose entries are sign-flipped against the original. This is the only way to "undo" a transaction. The reversal is a **new** transaction with a new id, linked back via a `reverses_id` field on the new row. Both rows remain.
+- No `PATCH /transactions/:id`. No `DELETE /transactions/:id`. Ledger immutability is non-negotiable — corrections are always offsetting transactions, never mutations. This is the same rule real accounting systems enforce, and it's what makes audit possible.
+
+**TODO — Authentication and audit trail.** There is currently no auth and no notion of "who" — every request is anonymous. Production needs both. There are two viable paths and the choice is a build-vs-buy question:
+
+- **Build (Better Auth):** Implement from the ground up with Better Auth as the framework. This gives full control over session/cookie shape, magic-link flow, MFA enrollment, OAuth provider integration, and per-tenant signing key rotation. Worth the cost if we need custom flows that a hosted IdP won't bend to (e.g., institution-specific signing keys, regulated KYC flows, or air-gapped deployments).
+- **Buy (Clerk or Auth0):** Drop in a hosted identity provider. Much faster to ship, far less code to own, the JWT verification path is a 10-line middleware. The trade-off is vendor lock-in on the user-management UX and a hard ceiling on how custom the auth flow can get without going off-rails.
+
+Either path produces the same downstream shape inside the API:
+- A `RequestContext` ( `{ userId, requestId, traceId }` ) is decorated onto every Fastify request at the route layer and threaded into the service. The service signature becomes `create(input, ctx)` rather than `create(input)`. This is a uniform plumbing change regardless of which auth provider sits in front.
+- Resources gain `created_by: UserId` on `Account` and `Transaction`. The "who did what" question is then a direct SQL filter, no joins required.
+- An append-only `audit_events` table: `{event_id, user_id, request_id, action, resource_type, resource_id, payload_before, payload_after, timestamp}`. Writes happen after the domain commit so they cannot block the write path. This is where the *full* audit story lives — `created_by` on the resource answers "who?", the events table answers "exactly what changed, when, and from what?" Both layers exist because they serve different query patterns.
+
+**TODO — Pluggable logger service.** Today the only logger is Fastify's built-in pino instance accessed via `reply.log`. Production needs multi-destination logging without service-layer code knowing where logs end up:
+
+- Introduce a `Logger` interface (`info`, `warn`, `error`, with structured context). Service-layer code logs through the interface — never through `reply.log` directly. This is the seam.
+- Implementations: `PinoLogger` (the existing default), `StdoutLogger`, `FileLogger` with rotation, `RemoteLogger` for Datadog / CloudWatch / Loki / etc.
+- A `CompositeLogger` that fans out to N child loggers based on environment config. Same call site, N sinks.
+- Preserve request-scoped correlation. The `requestId` from the auth context (#3 above) is bound onto the logger instance per-request, so any log line in any sink can be joined back to the originating request.
+- The existing `reply.log.error` call inside `mapError` (`src/routes/error-mapper.ts`) is the one place that still uses Fastify's logger directly. That call site gets adapted to go through the composite, but the contract is unchanged — unknown errors still log full stack server-side, never leak to the client.
+
+**TODO — OpenTelemetry instrumentation.** No tracing or metrics exist today. Adding them is a service, not a sprinkle of decorators on hot paths:
+
+- A `Telemetry` service that wraps the OpenTelemetry SDK. Pluggable exporter (OTLP by default; Jaeger / Tempo / Honeycomb behind the same interface).
+- Spans organized by layer: HTTP route → service operation (`account.create`, `transaction.create`, `transaction.reverse`) → store call. The *service* span is where the meaningful business attributes go (`transaction.entry_count`, `transaction.cents_total`, `idempotent_hit: bool`) because that's where the invariants live.
+- Metrics: counters per `statusCode`, counters per `DomainError` code (so we can alert on `UNBALANCED_TRANSACTION` rate vs `DUPLICATE_ID` rate independently), and latency histograms at the route and service layer.
+- Correlation: the incoming `traceparent` header is parsed at the route and propagated into the same `RequestContext` as the auth user id and the logger request id. One context object, one set of correlation ids — logs, traces, and audit events all join cleanly without three separate plumbing layers.
+
+**TODO — Cents-only on the wire (breaking change).** The current API accepts USD dollars at the boundary and converts to cents in the service via `toCents`. That conversion is a defensive boundary, but it exists because the wire DTO chose a human-readable shape. If I were starting over (or cutting a v2), I'd make the wire integer cents and remove the conversion entirely:
+
+- `amount` and `balance` on the wire become `z.number().int().nonnegative()` directly. No fractional dollars. No `MoneyDollarsSchema`. No `.refine(≤2dp)` drift tolerance.
+- `toCents` is deleted from the service. The value flows from request → schema → service → store as an integer the whole way. The `Cents` brand is applied once at the schema layer and never removed.
+- Removes the entire float-rounding class of bugs at the API boundary. The schema currently has to reason about whether `10`, `10.00`, and `10.000000001` are all "the same value" via an epsilon comparison; with cents on the wire, the question never arises — the type system enforces it.
+- Trade-off: less human-readable in `curl`. `amount: 10000` instead of `amount: 100.00`. That's a real ergonomic cost for hand-debug sessions, but for programmatic clients (which is almost always who is calling a ledger API) it's a net win because the boundary is unambiguous.
+- Migration: this is breaking, so it needs a versioned URL prefix (`/v2/accounts`, `/v2/transactions`) or a `Content-Type: application/vnd.conduit.v2+json` negotiation. I'd lean toward the URL prefix — lower client friction, easier to deprecate the v1 path on a fixed timeline.
+- This pairs well with #1 (multi-currency): once we're integer-minor-units on the wire, the per-currency exponent table is purely a display concern, not an arithmetic one. The wire is already in the smallest indivisible unit for the currency.
