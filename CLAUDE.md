@@ -51,6 +51,7 @@ Fastify 5 + TypeScript 5 (strict, `noUncheckedIndexedAccess`, `noImplicitOverrid
 - `.github/workflows/ci.yml` runs `pnpm lint → pnpm test:coverage → pnpm build` on push to `main` only (no PR trigger).
 - CI fails if coverage drops below the 80% thresholds OR if `tsc` reports any error. Match locally with the `verify-code-changes` skill before merging.
 - `pnpm install` in CI is implicitly `--frozen-lockfile` (pnpm detects `CI=true`). A `package.json` change without a committed `pnpm-lock.yaml` update will pass locally but fail at the install step in CI.
+- `pnpm/action-setup@v6` step takes NO `with: version:` — the version is read from `packageManager: pnpm@X.Y.Z` in `package.json`. Specifying both causes v6 to fail fast with "Multiple versions of pnpm specified". To bump pnpm, edit `packageManager` only; CI follows.
 
 ## HTTP response envelope (unified)
 - EVERY response (2xx, 4xx, 5xx) uses the same shape: `{ success: boolean, statusCode: number, message: string, data: T | null }`. Helpers live in `src/routes/response.ts`: `successReply(reply, code, data, message?)` and `errorReply(reply, code, message)`.
