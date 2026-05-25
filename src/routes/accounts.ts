@@ -3,6 +3,7 @@ import { AccountIdParamSchema, CreateAccountBodySchema, accountToWire } from './
 import { AccountService } from '../services/account-service.js';
 import type { AccountStore } from '../stores/account-store.js';
 import { mapError } from './error-mapper.js';
+import { errorReply, successReply } from './response.js';
 
 interface AccountsPluginOpts {
   readonly accounts: AccountStore;
@@ -14,11 +15,11 @@ export const accountRoutes: FastifyPluginAsync<AccountsPluginOpts> = async (app,
   app.post('/accounts', async (request, reply) => {
     const parsed = CreateAccountBodySchema.safeParse(request.body);
     if (!parsed.success) {
-      return reply.badRequest(parsed.error.issues[0]?.message ?? 'invalid body');
+      return errorReply(reply, 400, parsed.error.issues[0]?.message ?? 'invalid body');
     }
     try {
       const { account, created } = service.create(parsed.data);
-      return reply.code(created ? 201 : 200).send(accountToWire(account));
+      return successReply(reply, created ? 201 : 200, accountToWire(account));
     } catch (err) {
       return mapError(reply, err);
     }
@@ -27,12 +28,12 @@ export const accountRoutes: FastifyPluginAsync<AccountsPluginOpts> = async (app,
   app.get('/accounts/:id', async (request, reply) => {
     const parsed = AccountIdParamSchema.safeParse(request.params);
     if (!parsed.success) {
-      return reply.badRequest(parsed.error.issues[0]?.message ?? 'invalid id');
+      return errorReply(reply, 400, parsed.error.issues[0]?.message ?? 'invalid id');
     }
     const account = service.get(parsed.data.id);
     if (account === undefined) {
-      return reply.notFound(`Account not found: ${parsed.data.id}`);
+      return errorReply(reply, 404, `Account not found: ${parsed.data.id}`);
     }
-    return reply.send(accountToWire(account));
+    return successReply(reply, 200, accountToWire(account));
   });
 };

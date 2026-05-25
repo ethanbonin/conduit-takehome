@@ -26,10 +26,13 @@ describe('POST /accounts — happy path', () => {
     const res = await post({ direction: 'debit' });
     expect(res.statusCode).toBe(201);
     const body = res.json();
-    expect(body.id).toMatch(V4);
-    expect(body.name).toBeNull();
-    expect(body.direction).toBe('debit');
-    expect(body.balance).toBe(0);
+    expect(body.success).toBe(true);
+    expect(body.statusCode).toBe(201);
+    expect(body.message).toBe('Created');
+    expect(body.data.id).toMatch(V4);
+    expect(body.data.name).toBeNull();
+    expect(body.data.direction).toBe('debit');
+    expect(body.data.balance).toBe(0);
   });
 
   it('201 echoes the caller-supplied id, name, and balance (in USD)', async () => {
@@ -41,35 +44,43 @@ describe('POST /accounts — happy path', () => {
     });
     expect(res.statusCode).toBe(201);
     expect(res.json()).toEqual({
-      id: ID_A,
-      name: 'Cash',
-      direction: 'debit',
-      balance: 12.34,
+      success: true,
+      statusCode: 201,
+      message: 'Created',
+      data: {
+        id: ID_A,
+        name: 'Cash',
+        direction: 'debit',
+        balance: 12.34,
+      },
     });
   });
 
   it('balance defaults to 0 when omitted', async () => {
     const res = await post({ id: ID_A, direction: 'credit' });
     expect(res.statusCode).toBe(201);
-    expect(res.json().balance).toBe(0);
+    expect(res.json().data.balance).toBe(0);
   });
 
   it('omitted name is emitted as null on the wire (not absent)', async () => {
     const res = await post({ id: ID_A, direction: 'debit' });
     const body = res.json();
-    expect(body.name).toBeNull();
-    expect(Object.keys(body)).toContain('name');
+    expect(body.data.name).toBeNull();
+    expect(Object.keys(body.data)).toContain('name');
   });
 });
 
 describe('POST /accounts — idempotency', () => {
-  it('a retry with identical body returns 200 with the same body', async () => {
+  it('a retry with identical body returns 200 with success=true and the same data', async () => {
     const body = { id: ID_A, name: 'Cash', direction: 'debit', balance: 10 };
     const first = await post(body);
     const second = await post(body);
     expect(first.statusCode).toBe(201);
+    expect(first.json().message).toBe('Created');
     expect(second.statusCode).toBe(200);
-    expect(second.json()).toEqual(first.json());
+    expect(second.json().success).toBe(true);
+    expect(second.json().message).toBe('OK');
+    expect(second.json().data).toEqual(first.json().data);
   });
 
   it('after an idempotent retry, GET still returns one account', async () => {
@@ -78,7 +89,7 @@ describe('POST /accounts — idempotency', () => {
     await post(body);
     const fetched = await get(ID_A);
     expect(fetched.statusCode).toBe(200);
-    expect(fetched.json()).toEqual({
+    expect(fetched.json().data).toEqual({
       id: ID_A,
       name: null,
       direction: 'debit',
@@ -88,27 +99,29 @@ describe('POST /accounts — idempotency', () => {
 });
 
 describe('POST /accounts — 409 conflict', () => {
-  it('mismatched direction → 409 with {code: DUPLICATE_ID}', async () => {
+  it('mismatched direction → 409 with success=false and Duplicate-id message', async () => {
     await post({ id: ID_A, direction: 'debit' });
     const res = await post({ id: ID_A, direction: 'credit' });
     expect(res.statusCode).toBe(409);
     const body = res.json();
-    expect(body.code).toBe('DUPLICATE_ID');
+    expect(body.success).toBe(false);
+    expect(body.statusCode).toBe(409);
     expect(body.message).toContain(ID_A);
+    expect(body.data).toBeNull();
   });
 
   it('mismatched name → 409', async () => {
     await post({ id: ID_A, name: 'A', direction: 'debit' });
     const res = await post({ id: ID_A, name: 'B', direction: 'debit' });
     expect(res.statusCode).toBe(409);
-    expect(res.json().code).toBe('DUPLICATE_ID');
+    expect(res.json().success).toBe(false);
   });
 
   it('mismatched balance → 409', async () => {
     await post({ id: ID_A, direction: 'debit', balance: 10 });
     const res = await post({ id: ID_A, direction: 'debit', balance: 11 });
     expect(res.statusCode).toBe(409);
-    expect(res.json().code).toBe('DUPLICATE_ID');
+    expect(res.json().success).toBe(false);
   });
 
   it('original record is intact after a 409 (GET returns the original body)', async () => {
@@ -120,14 +133,16 @@ describe('POST /accounts — 409 conflict', () => {
     });
     await post({ id: ID_A, name: 'Other', direction: 'debit' });
     const fetched = await get(ID_A);
-    expect(fetched.json()).toEqual(original.json());
+    expect(fetched.json().data).toEqual(original.json().data);
   });
 });
 
 describe('POST /accounts — 400 validation', () => {
-  it('missing direction → 400', async () => {
+  it('missing direction → 400 with success=false', async () => {
     const res = await post({ name: 'x' });
     expect(res.statusCode).toBe(400);
+    expect(res.json().success).toBe(false);
+    expect(res.json().data).toBeNull();
   });
 
   it('direction with bad casing → 400', async () => {
@@ -176,20 +191,29 @@ describe('GET /accounts/:id', () => {
     const posted = await post({ id: ID_A, name: 'Cash', direction: 'debit', balance: 7 });
     const res = await get(ID_A);
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual(posted.json());
+    expect(res.json()).toEqual({
+      success: true,
+      statusCode: 200,
+      message: 'OK',
+      data: posted.json().data,
+    });
   });
 
   it('emits name as null when the account was created without one', async () => {
     await post({ id: ID_A, direction: 'debit' });
     const body = (await get(ID_A)).json();
-    expect(body.name).toBeNull();
-    expect(Object.keys(body)).toContain('name');
+    expect(body.data.name).toBeNull();
+    expect(Object.keys(body.data)).toContain('name');
   });
 
-  it('returns 404 for a well-formed but unknown v4 id', async () => {
+  it('returns 404 with the unified envelope for a well-formed but unknown v4 id', async () => {
     const res = await get(ID_B);
     expect(res.statusCode).toBe(404);
-    expect(res.json().message).toContain(ID_B);
+    const body = res.json();
+    expect(body.success).toBe(false);
+    expect(body.statusCode).toBe(404);
+    expect(body.message).toContain(ID_B);
+    expect(body.data).toBeNull();
   });
 
   it('returns 400 for a v1 uuid in the path', async () => {

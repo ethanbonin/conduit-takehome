@@ -1,15 +1,15 @@
 import type { FastifyReply } from 'fastify';
 import { DomainError } from '../domain/errors.js';
+import { errorReply } from './response.js';
 
-// The expected-exception channel for the HTTP layer. `DomainError` subclasses
-// carry their own `httpStatus` and `code`; anything else is a programmer bug
-// and gets rethrown to Fastify's default 500 handler so the stack survives in
-// logs and the `{ code, message }` envelope stays reserved for *expected*
-// failures. Both 4xx (e.g. DuplicateIdError → 409) and 5xx (e.g.
-// UnknownAccountInBatchError → 500) DomainErrors flow through the same branch.
+// Single error channel for the HTTP layer. `DomainError` subclasses carry
+// their own `httpStatus` and surface their `message` verbatim. Anything else
+// is a programmer bug — log it at error level so the stack survives, then
+// emit a generic 500 envelope. Internal error details never reach the client.
 export function mapError(reply: FastifyReply, err: unknown): FastifyReply {
   if (err instanceof DomainError) {
-    return reply.code(err.httpStatus).send({ code: err.code, message: err.message });
+    return errorReply(reply, err.httpStatus, err.message);
   }
-  throw err;
+  reply.log.error(err, 'unexpected error in route handler');
+  return errorReply(reply, 500, 'Internal Server Error');
 }

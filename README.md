@@ -1,5 +1,176 @@
 # Take Home Technical Thought Process
 
+## Getting Started
+
+A double-entry ledger API. In-memory storage, no database. After cloning:
+
+### Prerequisites
+
+- **Node.js 22+** — check with `node -v`.
+- **pnpm 10+** — install with `npm i -g pnpm` or `corepack enable && corepack prepare pnpm@latest --activate`.
+
+### Install and run
+
+```bash
+git clone <this-repo-url>
+cd conduit-takehome
+pnpm install
+pnpm dev              # watch-mode server on http://localhost:3000
+```
+
+The server logs are pretty-printed in dev. To run the full validation suite locally:
+
+```bash
+pnpm lint             # eslint
+pnpm test:unit        # vitest, one shot
+pnpm test:coverage    # vitest + v8 coverage (80% thresholds)
+pnpm build            # tsc → dist/
+```
+
+### Exercise the API with curl
+
+Every response follows the same envelope: `{ success, statusCode, message, data }`. On error, `data` is `null` and `message` carries the human-readable reason. Copy the blocks below in order — each one feeds the next.
+
+**1. Create a debit-direction account** (an asset, e.g. Cash):
+
+```bash
+curl -sS -X POST http://localhost:3000/accounts \
+  -H 'content-type: application/json' \
+  -d '{
+    "id": "11111111-1111-4111-8111-111111111111",
+    "name": "Cash",
+    "direction": "debit"
+  }'
+```
+
+Response (HTTP 201):
+
+```json
+{
+  "success": true,
+  "statusCode": 201,
+  "message": "Created",
+  "data": {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "name": "Cash",
+    "direction": "debit",
+    "balance": 0
+  }
+}
+```
+
+**2. Create a credit-direction account** (e.g. Revenue):
+
+```bash
+curl -sS -X POST http://localhost:3000/accounts \
+  -H 'content-type: application/json' \
+  -d '{
+    "id": "22222222-2222-4222-8222-222222222222",
+    "name": "Revenue",
+    "direction": "credit"
+  }'
+```
+
+**3. Fetch an account by id**:
+
+```bash
+curl -sS http://localhost:3000/accounts/11111111-1111-4111-8111-111111111111
+```
+
+**4. Post a balanced transaction** (debit Cash $100, credit Revenue $100):
+
+```bash
+curl -sS -X POST http://localhost:3000/transactions \
+  -H 'content-type: application/json' \
+  -d '{
+    "name": "first sale",
+    "entries": [
+      { "direction": "debit",  "account_id": "11111111-1111-4111-8111-111111111111", "amount": 100 },
+      { "direction": "credit", "account_id": "22222222-2222-4222-8222-222222222222", "amount": 100 }
+    ]
+  }'
+```
+
+After this returns 201, both balances are `100` — refetch either account with step 3 to verify.
+
+**5. Try an idempotent retry** (same `id` + same body → HTTP 200, balances NOT double-applied):
+
+```bash
+TXN_ID="55555555-5555-4555-8555-555555555555"
+
+# First request — 201 Created
+curl -sS -X POST http://localhost:3000/transactions \
+  -H 'content-type: application/json' \
+  -d "{
+    \"id\": \"$TXN_ID\",
+    \"entries\": [
+      { \"direction\": \"debit\",  \"account_id\": \"11111111-1111-4111-8111-111111111111\", \"amount\": 5 },
+      { \"direction\": \"credit\", \"account_id\": \"22222222-2222-4222-8222-222222222222\", \"amount\": 5 }
+    ]
+  }"
+
+# Identical retry — 200 OK, no balance change
+curl -sS -X POST http://localhost:3000/transactions \
+  -H 'content-type: application/json' \
+  -d "{
+    \"id\": \"$TXN_ID\",
+    \"entries\": [
+      { \"direction\": \"debit\",  \"account_id\": \"11111111-1111-4111-8111-111111111111\", \"amount\": 5 },
+      { \"direction\": \"credit\", \"account_id\": \"22222222-2222-4222-8222-222222222222\", \"amount\": 5 }
+    ]
+  }"
+```
+
+**6. Try a conflicting retry** (same id, different amount → HTTP 409):
+
+```bash
+curl -sS -X POST http://localhost:3000/transactions \
+  -H 'content-type: application/json' \
+  -d "{
+    \"id\": \"$TXN_ID\",
+    \"entries\": [
+      { \"direction\": \"debit\",  \"account_id\": \"11111111-1111-4111-8111-111111111111\", \"amount\": 999 },
+      { \"direction\": \"credit\", \"account_id\": \"22222222-2222-4222-8222-222222222222\", \"amount\": 999 }
+    ]
+  }"
+```
+
+Response (HTTP 409):
+
+```json
+{
+  "success": false,
+  "statusCode": 409,
+  "message": "Duplicate transaction id: 55555555-5555-4555-8555-555555555555",
+  "data": null
+}
+```
+
+**7. Try an unbalanced transaction** (HTTP 422):
+
+```bash
+curl -sS -X POST http://localhost:3000/transactions \
+  -H 'content-type: application/json' \
+  -d '{
+    "entries": [
+      { "direction": "debit",  "account_id": "11111111-1111-4111-8111-111111111111", "amount": 50 },
+      { "direction": "credit", "account_id": "22222222-2222-4222-8222-222222222222", "amount": 25 }
+    ]
+  }'
+```
+
+Response (HTTP 422):
+
+```json
+{
+  "success": false,
+  "statusCode": 422,
+  "message": "Unbalanced transaction: debits=5000c credits=2500c",
+  "data": null
+}
+```
+
+The rest of this README is a chronological journal of the architecture decisions I made along the way.
 
 ### Project Start
 
@@ -32,6 +203,55 @@ It was for 2 reasons I chose Fastify over express. 1. Fastify comes out of the b
 ### Why PNPM vs NPM
 
 I used `yarn` for many years. It was beautiful. It had some many useful features that npm did not have at the time... Then I was introduced to pnpm for monorepo development (workspaces) and it made my life so much better. Currently at Prahsys we do not use monorepos, but it's my go to dependency manager for any project.
+
+### API Response Structure
+
+This section describes the wire envelope used by every endpoint. The shape is uniform across 2xx, 4xx, and 5xx — clients destructure exactly the same keys whether the request succeeded or failed.
+
+```json
+{
+  "success": boolean,
+  "statusCode": number,
+  "message": string,
+  "data": <payload> | null
+}
+```
+
+#### 1. One envelope, every response
+
+The earlier draft of the system used two channels: `@fastify/sensible`'s `{statusCode, error, message}` for validation 4xx, and a custom `{code, message}` for domain throws. The argument for the split was honest — validation errors describe *the request*, domain errors describe *the system state* — but the cost showed up on the client side: a generic response decoder had to branch on which shape it was looking at, and the `success` boolean wasn't observable without inspecting the HTTP status code.
+
+The unified envelope makes the success boolean explicit and gives every response the same `data` slot. Success carries the resource (`accountToWire(...)` / `transactionToWire(...)`); failure carries `null`. One decoder, one destructure, one place to add cross-cutting fields (request id, trace id) later if needed.
+
+#### 2. No machine-readable `code` field on the wire
+
+An interim draft of the unified envelope had `code: string | null` — `'DUPLICATE_ID'`, `'UNBALANCED_TRANSACTION'`, etc. on the error path, and `null` for validation 400s. I dropped it. The reasoning:
+
+- Clients already need to handle the HTTP `statusCode` for protocol-level branching (retry on 5xx, refresh-and-retry on 409, give up on 422). That's the canonical discriminator.
+- Most `DomainError` subclasses already have a unique `httpStatus` — `DuplicateIdError` is 409, validation is 400, missing resources are 404. Where multiple errors share a status (the three 422s — `ACCOUNT_NOT_FOUND`, `UNBALANCED_TRANSACTION`, `NEGATIVE_BALANCE`), the `message` carries enough specificity to distinguish them.
+- Writing a code dictionary speculatively would be inventing a contract. If a client ever needs to branch within a `statusCode` class, we can add the field then.
+
+The tradeoff: `message` is now load-bearing for any client that wants to branch within a `statusCode`. Don't refactor a `DomainError` message string without thinking about it.
+
+#### 3. Single error channel: `mapError` handles domain AND unknown errors
+
+Routes wrap their service call in a `try/catch` that delegates to `mapError(reply, err)` (in `src/routes/error-mapper.ts`). The mapper:
+
+- Routes a `DomainError` to its declared `httpStatus` with the error's `.message` verbatim.
+- Routes anything else to a 500 envelope with the generic `'Internal Server Error'` message — and `reply.log.error(err, …)` so the underlying stack survives in logs without leaking to the client.
+
+The previous design rethrew non-`DomainError` instances to Fastify's default 500 handler, which produced a different response shape than the domain channel. With the unified envelope, that asymmetry would have been a hole in the contract, so `mapError` now owns the 500 case too. There is still intentionally no `app.setErrorHandler` — the failure surface stays visible at the route.
+
+#### 4. `successReply` and `errorReply` enforce the shape
+
+`src/routes/response.ts` exports two helpers. Routes never call `reply.send(...)` directly with a bare resource — every send path goes through one of these:
+
+```ts
+return successReply(reply, created ? 201 : 200, accountToWire(account));
+return errorReply(reply, 400, parsed.error.issues[0]?.message ?? 'invalid body');
+```
+
+Centralizing the shape in two functions means the envelope can only diverge if someone deliberately bypasses them. If we ever need to add a new top-level field (e.g. `requestId`, `traceId`), it changes in one place. Default success messages are `'Created'` (201) and `'OK'` (200); callers can override with the optional 4th argument.
 
 ### Architecture decisions — Domain primitives & schemas
 
@@ -108,11 +328,11 @@ These notes cover the accounts vertical of the build: `AccountService`, the `acc
 
 #### 1. Idempotent POST: 200 on hit, 201 on create, 409 on mismatch
 
-`POST /accounts` carrying an explicit `id` is idempotent. If the id already exists and the body matches byte-for-byte on `(name, direction, balance-in-cents)`, the route returns **200** with the existing account. If the id exists but the body diverges on any of those three fields, the route returns **409** with `{code: 'DUPLICATE_ID', message: ...}`. Fresh ids (or no id) always return **201**.
+`POST /accounts` carrying an explicit `id` is idempotent. If the id already exists and the body matches byte-for-byte on `(name, direction, balance-in-cents)`, the route returns **200** with the existing account. If the id exists but the body diverges on any of those three fields, the route returns **409** with `data: null` and a message describing the duplicate id. Fresh ids (or no id) always return **201**. All three responses use the same unified envelope (see *API Response Structure*).
 
 The 200/201 distinction is the signal I care about for clients. `200` says "you already did this, nothing changed server-side" — safe retry. `201` says "I just created a record" — first request landed. Conflating them under `201` would let a client lose the "I'm out of sync" signal that a 409 mismatch would otherwise prove.
 
-The 409 path uses `DuplicateIdError`, the same class the store throws on a raw id collision. They produce the same caller remediation ("pick a different id or send the same body"), and a finer-grained `DUPLICATE_ID_MISMATCH` variant would be speculative scope until someone asks for telemetry that needs to disambiguate.
+The 409 path uses `DuplicateIdError`, the same class the store throws on a raw id collision. They produce the same caller remediation ("pick a different id or send the same body"), so introducing a finer-grained subclass for the canonical-mismatch path vs the raw-collision path would be speculative scope until someone asks for a signal that needs to disambiguate.
 
 #### 2. Idempotency comparison is byte-for-byte (strict `===`), in cents
 
@@ -130,7 +350,7 @@ Balance is compared as integer **cents**, not USD. Two retries that send `10` an
 const balanceCents = toCents(input.balance ?? 0);
 ```
 
-I deliberately did not put `z.number().default(0)` in the schema. The reason is the same as why the schema rejects explicit `null` — the schema's job is to **validate raw wire shape**, not to invent values. Hiding the default inside the schema would mean "the wire DTO has a default" — true at runtime, but invisible at the call site that actually applies it. Putting the default in the service keeps the line of code that owns it visible in the request flow.
+I deliberately did not put `z.number().default(0)` in the schema. The reason is the same as why the schema rejects explicit `null` — the schema's job is to **validate raw wire shape, not to invent values**. Hiding the default inside the schema would mean "the wire DTO has a default" — true at runtime, but invisible at the call site that actually applies it. Putting the default in the service keeps the line of code that owns it visible in the request flow.
 
 #### 4. `toCents`'s `RangeError` is defense-in-depth, not unreachable
 
@@ -147,30 +367,114 @@ The HTTP path doesn't need a test for this throw because the schema already prev
 `POST /accounts` wraps the `service.create` call in a `try/catch` that delegates to `mapError(reply, err)`. There is no global `setErrorHandler`. Three reasons:
 
 - **The failure surface is visible at the route.** Looking at the handler tells you which exceptions it catches and how they map to HTTP. A global handler would hide that contract.
-- **It doesn't compete with `@fastify/sensible`.** Validation failures use `reply.badRequest()` directly; only domain throws flow through `mapError`. A global handler would have to disambiguate sensible's HTTP-error class, Fastify's own schema-validation errors, our `DomainError` subclasses, and unknowns — a discriminator I'd rather not write yet.
+- **`mapError` is intentionally minimal.** With one envelope and one helper, the per-route catch reads as: "if the service threw, ask `mapError` how to translate it." A global handler would centralize that, but the cost is one extra level of indirection for a 3-line function. Until `mapError` grows enough behavior to need its own seam, keeping it per-route is the simpler shape.
 - **It reserves `setErrorHandler` for true cross-cutting concerns** (request-id propagation, audit logging, top-level 5xx pretty-printing) that would otherwise have to share the handler with domain mapping.
 
 The tradeoff is one `try/catch` per write route. There are two write routes in the entire system. Acceptable.
 
-#### 6. Two error-response channels, by design
+The 400 messages are surfaced through `parsed.error.issues[0]?.message ?? 'invalid body'`, passed to `errorReply(reply, 400, ...)`. The schema already curates these messages (`amount must be positive`, `must be a UUID v4`, …) — passing them through to the client makes the API self-documenting under `curl` without adding any schema-introspection endpoint.
 
-Validation 4xx responses use `@fastify/sensible`'s shape:
-
-```json
-{ "statusCode": 400, "error": "Bad Request", "message": "..." }
-```
-
-Domain-error responses use `mapError`'s shape:
-
-```json
-{ "code": "DUPLICATE_ID", "message": "..." }
-```
-
-These are intentionally different. Validation errors describe **the request** ("you sent something malformed"); domain errors describe **the system state** ("the system can't honor this otherwise-well-formed request"). Forcing both into the same envelope would either lose the validation message detail or invent fake `code` strings for sensible's family of HTTP errors. The two channels are separate because the things they describe are separate.
-
-The 400 messages are surfaced through `parsed.error.issues[0]?.message ?? 'invalid body'`. The schema already curates these messages (`amount must be positive`, `must be a UUID v4`, …) — passing them through to the client makes the API self-documenting under `curl` without adding any schema-introspection endpoint.
-
-#### 7. Same-reference returns on idempotent hit
+#### 6. Same-reference returns on idempotent hit
 
 On an idempotent match, `AccountService.create` returns the same `Account` reference the store currently holds — not a clone. This is consistent with the store's "no defensive clone" stance. The wire is *not* exposed to the stored object: `accountToWire(account)` allocates a fresh DTO on every response, so a client that mutates its response object can't reach back into the store. The identity is preserved across the boundary where it matters (tests assert `toBe` on consecutive idempotent hits) and broken at the boundary where it would be unsafe (the wire layer).
 
+### Architecture decisions — Transactions vertical (ledger math, service, route)
+
+These notes cover the final layer: `src/domain/ledger.ts`, `TransactionService`, the `transactionRoutes` plugin, and the wire-up in `buildApp()`. With this in place the brief is satisfied — `POST /transactions` works end-to-end, double-entry invariants hold, and idempotent retries behave the way I'd want as a client.
+
+The interesting decisions here were less about "what to build" and more about "what to push where". The ledger module is pure math, the service owns every invariant, the route is dumb glue. The discipline of keeping those layers from leaking into each other is the actual deliverable.
+
+#### 1. `src/domain/ledger.ts` is pure functions — no I/O, no error throws
+
+The three primitives — `applyEntryToAccount`, `sumByDirection`, `isTransactionBalanced` — are the only place the *math* of double-entry lives. They take values and return values. They don't reach into a store, they don't throw `DomainError`, they don't know what HTTP is.
+
+The reason is straightforward: this is the part of the system that has the highest leverage for property-style testing later (think `fast-check`). Anything that throws or does I/O is harder to fuzz. Keeping the math pure also means the same primitives work for whatever comes next — a balance projection endpoint, a "what-if" simulator, a CSV importer — without dragging the service's invariants along for the ride.
+
+`applyEntryToAccount` takes `(account, direction, amount)` rather than `(account, entry)`. The function reads only the direction and amount fields off an entry; making it take the whole `Entry` would force callers (tests, future use sites) to fabricate `id` and `accountId` fields the helper has no business knowing about. The looser signature is the more honest one.
+
+#### 2. The truth table is encoded as a single `===` between two `Direction` values
+
+`applyEntryToAccount` is essentially one line:
+
+```ts
+const next = account.direction === entryDirection
+  ? addCents(account.balance, amount)
+  : subCents(account.balance, amount);
+```
+
+This is the entire rule of double-entry: a debit-direction account (assets, expenses) grows on debit entries and shrinks on credits; a credit-direction account (liabilities, equity, revenue) does the opposite. Same direction → support the natural balance → add. Opposite direction → work against → subtract. The four-row truth table from the spec collapses into one boolean comparison, and the unit test pins all four rows via `it.each` so the encoding can't drift.
+
+I find that compressing a domain rule into the minimum number of code lines that still expresses the rule's intent is usually the right move. The alternative — a `switch` over four `(account.direction, entry.direction)` pairs — would be more verbose and would obscure that the underlying invariant is "same vs different", not "four cases".
+
+#### 3. Validation ordering: idempotency BEFORE invariant checks
+
+`TransactionService.create` runs steps in this order:
+
+1. Materialize the candidate aggregate (id-stamp, USD → cents).
+2. Idempotency check: same id?
+3. Balance check (debits === credits in cents).
+4. Account resolution + fold.
+5. Non-negative check on folded balances.
+6. Commit (`applyBatch` then `transactions.create`).
+
+The non-obvious choice is putting idempotency at step 2, before any invariant check. Two reasons:
+
+A matching retry of an already-applied transaction never re-touches the balance/account-resolution path. That work was already done on the original request; re-running it would be wasted CPU, and — more subtly — it would re-validate against possibly-changed account state, so a previously successful idempotent retry could now fail. Short-circuiting on canonical match keeps the retry stable.
+
+A conflicting retry (same id, divergent body) returns 409 even if the body is *also* unbalanced. 409 ("you already did something different with this id") is a more actionable signal for the client than 422 ("what you sent is malformed") — the 409 tells the client there's a state divergence to investigate, where a 422 would let them blindly resubmit a fixed body and still hit the same conflict.
+
+#### 4. Canonical equality excludes entry ids — "intent vs identity"
+
+Two transactions are canonically equal iff they have the same `name` (strict ===) and the same multiset of `(direction, accountId, amountCents)` triples. Entry ids are deliberately excluded.
+
+I think about it this way: entry ids are *internal identity*. They identify a specific row in the ledger. The *intent* of the request — "move $X from account A in direction D" — is captured by direction + account + amount. A retry that expresses the same intent should be idempotent, regardless of whether the client preserved entry ids across attempts.
+
+This is also the practical answer: clients commonly omit entry ids on retry (the spec lets them be `.optional()`), and the server generates fresh ones each call. If the canonical form included entry ids, every server-generated-id retry would falsely register as a 409 — the opposite of what idempotency is supposed to do.
+
+The sort step (`entries.map(key).sort()`) makes the comparison order-independent, so a client that resends entries in a different order also still matches. The cost is `O(N log N)` per request, which is irrelevant for the entry counts a real transaction will ever have.
+
+#### 5. The "working map" fold uses read-through (`working.get(id) ?? store.get(id)`)
+
+Inside the fold, for each entry I look up the current account state with `working.get(accountId) ?? accounts.get(accountId)`. This is *read-through*: a second entry against the same account sees the running balance from the first entry, not the store's untouched value.
+
+The reason matters. Without read-through, a transaction like `[debit 100 to A, credit 30 to A, credit 70 to B]` where A is debit-direction starting at 0 would project both A-entries against `balance = 0` and arrive at the wrong final value. With read-through, the second entry sees `working.get(A).balance = 100` from the first apply, subtracts 30, lands on 70. B is independent, ends at 70.
+
+Two-entry transactions hide this — most spec examples are exactly two entries. The bug only shows up with three-or-more entries touching the same account, and it's exactly the bug that would slip through review if I'd written the obvious "single-pass map over entries" instead. The test for it (`multi-entry fold to the same account`) is short but earns its keep.
+
+#### 6. The atomicity argument: JS event loop + zero `await` between steps
+
+Between the non-negative check (step 5 above) and the commit (`applyBatch` + `transactions.create` in step 6), there is no `await`. Both stores are in-memory and synchronous. The Node.js event loop is single-threaded, so nothing else can interleave between the projection and the writes.
+
+That is the *entire* atomicity story for this code. It only holds because the steps are synchronous. `applyBatch` itself is two-phase (validate every id, then write every entry), so it cannot fail half-way through either.
+
+This is a deliberate constraint, not an accident. The moment we change any of the following, the invariant breaks and we need an explicit transactional wrapper:
+
+- Move to a real DB. Wrap the two store calls in `BEGIN; …; COMMIT;` with `SERIALIZABLE` isolation (or `REPEATABLE READ` + a row-level lock on the touched accounts).
+- Add `await` between steps 5 and 6 — e.g., an audit-log `await write(...)` or a webhook fire. Either move the side effect *after* the commit, or wrap the surrounding region in a critical section.
+- Run multiple Node processes (cluster, workers, multi-instance behind a load balancer). The event loop is no longer a global serialization point; need a row lock or optimistic concurrency.
+
+I left a code comment on the commit region in `transaction-service.ts` flagging this exactly, so the next developer doesn't quietly insert an `await` and silently break atomicity.
+
+#### 7. The route is the same shape as `accountRoutes`
+
+`transactionRoutes` does exactly: `safeParse → service.create → successReply(reply, created ? 201 : 200, transactionToWire(transaction))` with a `try/catch` around the service call delegating to `mapError`. It is structurally identical to `accountRoutes.POST /accounts`.
+
+That's intentional. If a future developer learns one route, they've learned them all. There's no `transactionRoutes`-specific middleware, no special `setErrorHandler`, no per-route schema validation hook. The route layer in this codebase is "translate between wire and service, and nothing else." Anything more would be a place for behavior to drift between routes.
+
+## Future Work / Production Migration Path
+
+When this becomes real infrastructure, the in-memory model goes away. Here's what changes and what doesn't.
+
+**The seam is the store interfaces, not the service.** `AccountStore` and `TransactionStore` are TypeScript interfaces (`src/stores/*.ts`); the service depends on the interfaces, never on the concrete in-memory classes. Swapping `InMemoryAccountStore` for `PostgresAccountStore` is a wiring change in `app.ts` and nothing else. The service is unchanged, the routes are unchanged, the domain code is unchanged. That was the goal of the layering, and this is the test of whether it holds up.
+
+**`applyBatch` becomes a transactional UPDATE.** In the in-memory store, `applyBatch` is a two-phase loop. In a real DB it's a single `UPDATE accounts SET balance = CASE id WHEN … END WHERE id IN (…)` inside a transaction, or one `UPDATE` per touched account if the SQL gets gnarly. The two-phase property turns into row-level locking — `SELECT … FOR UPDATE` on every touched account at the top of the transaction, then `UPDATE`, then `COMMIT`. The service code doesn't change; the store's `applyBatch` body does.
+
+**Atomicity loses the event-loop guarantee.** The current code relies on synchronous execution between the projection and the commit (see *Architecture decisions — Transactions vertical → §6*). Once `applyBatch` does I/O, that's an `await`, and another request can interleave. The fix is to wrap the whole `service.create` body in an explicit DB transaction with `SERIALIZABLE` isolation, or to take row-level locks before the projection. Either way, the transactional wrapper *replaces* the event-loop guarantee — it doesn't supplement it.
+
+**Idempotency at scale.** `transactions.get(id)` becomes a DB read. For high write throughput, add a unique index on `transactions(id)` and let the DB enforce raw collisions; the service's canonical-equality check still discriminates same-payload retry (200) from divergent payload (409). The 409 conflict path stays the same; only the storage primitive underneath changes.
+
+**Multi-process / cluster.** As soon as more than one Node process is touching the same DB, the event-loop guarantee is gone entirely. Choose between pessimistic (`SELECT … FOR UPDATE` on touched accounts) and optimistic (`version` column on `accounts`, retry on `WHERE version = ?` failures) — the right answer depends on contention. Both fit behind the existing `AccountStore.applyBatch` contract; the contention model is a store-implementation choice.
+
+**Audit log.** Ledgers don't UPDATE or DELETE transactions; corrections are new offsetting transactions. So we don't need a soft-delete flag or an `updated_at` column on transactions. We *do* need an append-only `transaction_events` table or write-ahead log if regulatory audit is in scope. That's additive — new store, new write-through call, no change to the existing service shape.
+
+**What I'd NOT do prematurely.** I would not build a generic `LedgerRepository` façade, an `IUnitOfWork` interface, or a CQRS split before there's a second write path that actually needs it. The current layering — store interface, service, route — is intentionally flat. The DB migration above doesn't require any new abstractions; it requires swapping concrete classes behind interfaces that already exist. The minute the second write path appears (refunds? cross-account transfers with a different invariant set?), the abstraction will draw itself.

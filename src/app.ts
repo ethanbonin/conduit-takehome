@@ -3,6 +3,7 @@ import sensible from '@fastify/sensible';
 import { env } from './config/env.js';
 import { healthRoutes } from './routes/health.js';
 import { accountRoutes } from './routes/accounts.js';
+import { transactionRoutes } from './routes/transactions.js';
 import { InMemoryAccountStore } from './stores/account-store.js';
 import { InMemoryTransactionStore } from './stores/transaction-store.js';
 
@@ -25,11 +26,11 @@ export function buildApp(): FastifyInstance {
 
   const accounts = new InMemoryAccountStore();
   const transactions = new InMemoryTransactionStore();
-  void transactions;
 
   app.register(sensible);
   app.register(healthRoutes);
   app.register(accountRoutes, { accounts });
+  app.register(transactionRoutes, { accounts, transactions });
 
   return app;
 }
