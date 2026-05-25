@@ -191,18 +191,13 @@ I added my commands and skills folders inside .claude. This is to keep developme
 - SKILL `no-checks`: I created this skill because `verify-code-changes` is complete overkill and claude does not need to invoke the above skill. Say, implementing a fix for a className on a button doesn't necessarily need a unit testing and linting. 
 - COMMAND `magic`: This is my go to command. It immediately puts claude into plan mode, spawns two planning agents in parallel (one optimizing for pragmatic simplicity, one for robustness), resolves any open questions with me, and only writes code after I approve the synthesized plan. Claude then runs `verify-code-changes` to confirm lint, tests, and build all still pass.
 
-#### Docs folder
-
-For this project, I created a /docs folder to keep relevant architecture and design decisions inside there so I could properly reference them as I move forward. **The major** reason I added this: As a developer, you need to make sure other developers can come behind you and pick up the code base at any given time. With that being said, I've started using a plugin called `claude-md-management:revise-code-md` by Anthropic. There is now no excuses why you're commits can't be clean and your documentation up to date! 
-
-
 ### Why Fastify vs Express
 
 It was for 2 reasons I chose Fastify over express. 1. Fastify comes out of the box for typescript setup. 2. I've used express.js with and without typescript for a decade. Because the requirements didn't specify that I had to use express, I thought I would explore with Fastify. From my understanding, it uses schema-based serialization out of the gate. 
 
-### Why PNPM vs NPM
+### Architecture Decision
 
-I used `yarn` for many years. It was beautiful. It had some many useful features that npm did not have at the time... Then I was introduced to pnpm for monorepo development (workspaces) and it made my life so much better. Currently at Prahsys we do not use monorepos, but it's my go to dependency manager for any project.
+I chose a Hexagonal Architecture (Everything depends on the domain and the domain depends on nothing): a four-layer split — route → service → store → domain — with inward-only dependencies. Routes and services are adapters over a `Store` port (currently an in-memory implementation, swappable for Postgres without touching the domain); services orchestrate use-cases and enforce invariants; stores are thin repositories with an all-or-nothing `applyBatch` for the ledger's atomicity requirement; and the domain has no outward dependencies — it contains only types, branded ids (`AccountId`, `TransactionId`, `EntryId`), the `Cents` money helpers, and the `DomainError` hierarchy. The rule I enforce throughout: a layer may import from layers below it but never above, and the domain imports from nothing.
 
 ### API Response Structure
 
@@ -423,7 +418,7 @@ A matching retry of an already-applied transaction never re-touches the balance/
 
 A conflicting retry (same id, divergent body) returns 409 even if the body is *also* unbalanced. 409 ("you already did something different with this id") is a more actionable signal for the client than 422 ("what you sent is malformed") — the 409 tells the client there's a state divergence to investigate, where a 422 would let them blindly resubmit a fixed body and still hit the same conflict.
 
-#### 4. Canonical equality excludes entry ids — "intent vs identity"
+#### 4. "intent vs identity"
 
 Two transactions are canonically equal iff they have the same `name` (strict ===) and the same multiset of `(direction, accountId, amountCents)` triples. Entry ids are deliberately excluded.
 
@@ -432,34 +427,6 @@ I think about it this way: entry ids are *internal identity*. They identify a sp
 This is also the practical answer: clients commonly omit entry ids on retry (the spec lets them be `.optional()`), and the server generates fresh ones each call. If the canonical form included entry ids, every server-generated-id retry would falsely register as a 409 — the opposite of what idempotency is supposed to do.
 
 The sort step (`entries.map(key).sort()`) makes the comparison order-independent, so a client that resends entries in a different order also still matches. The cost is `O(N log N)` per request, which is irrelevant for the entry counts a real transaction will ever have.
-
-#### 5. The "working map" fold uses read-through (`working.get(id) ?? store.get(id)`)
-
-Inside the fold, for each entry I look up the current account state with `working.get(accountId) ?? accounts.get(accountId)`. This is *read-through*: a second entry against the same account sees the running balance from the first entry, not the store's untouched value.
-
-The reason matters. Without read-through, a transaction like `[debit 100 to A, credit 30 to A, credit 70 to B]` where A is debit-direction starting at 0 would project both A-entries against `balance = 0` and arrive at the wrong final value. With read-through, the second entry sees `working.get(A).balance = 100` from the first apply, subtracts 30, lands on 70. B is independent, ends at 70.
-
-Two-entry transactions hide this — most spec examples are exactly two entries. The bug only shows up with three-or-more entries touching the same account, and it's exactly the bug that would slip through review if I'd written the obvious "single-pass map over entries" instead. The test for it (`multi-entry fold to the same account`) is short but earns its keep.
-
-#### 6. The atomicity argument: JS event loop + zero `await` between steps
-
-Between the non-negative check (step 5 above) and the commit (`applyBatch` + `transactions.create` in step 6), there is no `await`. Both stores are in-memory and synchronous. The Node.js event loop is single-threaded, so nothing else can interleave between the projection and the writes.
-
-That is the *entire* atomicity story for this code. It only holds because the steps are synchronous. `applyBatch` itself is two-phase (validate every id, then write every entry), so it cannot fail half-way through either.
-
-This is a deliberate constraint, not an accident. The moment we change any of the following, the invariant breaks and we need an explicit transactional wrapper:
-
-- Move to a real DB. Wrap the two store calls in `BEGIN; …; COMMIT;` with `SERIALIZABLE` isolation (or `REPEATABLE READ` + a row-level lock on the touched accounts).
-- Add `await` between steps 5 and 6 — e.g., an audit-log `await write(...)` or a webhook fire. Either move the side effect *after* the commit, or wrap the surrounding region in a critical section.
-- Run multiple Node processes (cluster, workers, multi-instance behind a load balancer). The event loop is no longer a global serialization point; need a row lock or optimistic concurrency.
-
-I left a code comment on the commit region in `transaction-service.ts` flagging this exactly, so the next developer doesn't quietly insert an `await` and silently break atomicity.
-
-#### 7. The route is the same shape as `accountRoutes`
-
-`transactionRoutes` does exactly: `safeParse → service.create → successReply(reply, created ? 201 : 200, transactionToWire(transaction))` with a `try/catch` around the service call delegating to `mapError`. It is structurally identical to `accountRoutes.POST /accounts`.
-
-That's intentional. If a future developer learns one route, they've learned them all. There's no `transactionRoutes`-specific middleware, no special `setErrorHandler`, no per-route schema validation hook. The route layer in this codebase is "translate between wire and service, and nothing else." Anything more would be a place for behavior to drift between routes.
 
 ## Architecture diagram — Request / response lifecycle
 
@@ -488,15 +455,6 @@ the API can emit and the layer that originates it.
                                       │        "amount": 100.00 }
                                       │    ]
                                       │  }
-                                      ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ FASTIFY BOOTSTRAP                                       src/app.ts (buildApp)│
-│   • @fastify/sensible registered (kept for parity; helpers not used on wire) │
-│   • healthRoutes + accountRoutes + transactionRoutes mounted                 │
-│   • InMemoryAccountStore + InMemoryTransactionStore instantiated ONCE,       │
-│     injected into route plugins via fastify options                          │
-└─────────────────────────────────────┬────────────────────────────────────────┘
-                                      │  request dispatched to handler
                                       ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ ROUTE HANDLER                              src/routes/transactions.ts        │
@@ -744,76 +702,15 @@ code the API emits, the layer that originates it, and how it reaches the wire.
 │      │                              │           │     'Internal Server       │
 │      │                              │           │     Error')                │
 └──────┴──────────────────────────────┴───────────┴────────────────────────────┘
-
-mapError discriminator   src/routes/error-mapper.ts
-  if (err instanceof DomainError)
-    return errorReply(reply, err.httpStatus, err.message)
-  reply.log.error(err, 'unexpected error in route handler')
-  return errorReply(reply, 500, 'Internal Server Error')
-
-No global app.setErrorHandler. mapError is invoked per-route from each
-handler's try/catch — the failure surface stays visible at the call site.
-
-No `code` field on the wire. Clients discriminate on `statusCode` (HTTP
-semantics) and `message` (human-readable detail). The two 422s that share a
-status are distinguished by their message strings.
 ```
-
-### Three-state idempotency outcome
-
-`POST /accounts` and `POST /transactions` are both idempotent on the caller's
-`id`. The state machine below shows the three possible outcomes for a retry
-and how the service discriminates them.
-
-```
-                      Incoming POST with id = X
-                                │
-                                ▼
-                  ┌─────────────────────────────┐
-                  │ existing = store.get(X)     │
-                  └─────────────────────────────┘
-                                │
-              ┌─────────────────┼─────────────────┐
-              │                 │                 │
-              ▼                 ▼                 ▼
-       existing is        existing exists    existing exists
-       undefined          canonical EQUAL    canonical DIFF
-              │                 │                 │
-              ▼                 ▼                 ▼
-       store.create()     return existing    throw DuplicateIdError
-       commit fold        no writes          no writes
-       store.set()        no fold            no fold
-              │                 │                 │
-              ▼                 ▼                 ▼
-       201 Created        200 OK             409 Conflict
-       data: <new>        data: <existing>   data: null
-```
-
-The 200/201 split is the signal clients need to detect "I am out of sync" vs
-"my retry was absorbed as a no-op". Conflating both under 201 would mask
-duplicate-id mismatches; conflating both under 200 would hide first-write
-confirmations. The 409 path tells the client they reused an id with a
-different payload — actionable in a way that 422 would not be, which is why
-idempotency is checked BEFORE balance/account-existence invariants (see
-*Architecture decisions — Transactions vertical → §3*).
 
 ## Future Work / Production Migration Path
 
-When this becomes real infrastructure, the in-memory model goes away. Here's what changes and what doesn't.
+**TODO - Swap InMemory with Relational Database.** `AccountStore` and `TransactionStore` are TypeScript interfaces (`src/stores/*.ts`); the service depends on the interfaces, never on the concrete in-memory classes. Swapping `InMemoryAccountStore` for `PostgresAccountStore` is a wiring change in `app.ts` and nothing else. The service is unchanged, the routes are unchanged, the domain code is unchanged. That was the goal of the layering, and this is the test of whether it holds up.
 
-**The seam is the store interfaces, not the service.** `AccountStore` and `TransactionStore` are TypeScript interfaces (`src/stores/*.ts`); the service depends on the interfaces, never on the concrete in-memory classes. Swapping `InMemoryAccountStore` for `PostgresAccountStore` is a wiring change in `app.ts` and nothing else. The service is unchanged, the routes are unchanged, the domain code is unchanged. That was the goal of the layering, and this is the test of whether it holds up.
+**TODO - Multi-process / cluster.** As soon as more than one Node process is touching the same DB, the event-loop guarantee is gone entirely. Choose between pessimistic (`SELECT … FOR UPDATE` on touched accounts) and optimistic (`version` column on `accounts`, retry on `WHERE version = ?` failures) — the right answer depends on contention. Both fit behind the existing `AccountStore.applyBatch` contract; the contention model is a store-implementation choice.
 
-**`applyBatch` becomes a transactional UPDATE.** In the in-memory store, `applyBatch` is a two-phase loop. In a real DB it's a single `UPDATE accounts SET balance = CASE id WHEN … END WHERE id IN (…)` inside a transaction, or one `UPDATE` per touched account if the SQL gets gnarly. The two-phase property turns into row-level locking — `SELECT … FOR UPDATE` on every touched account at the top of the transaction, then `UPDATE`, then `COMMIT`. The service code doesn't change; the store's `applyBatch` body does.
-
-**Atomicity loses the event-loop guarantee.** The current code relies on synchronous execution between the projection and the commit (see *Architecture decisions — Transactions vertical → §6*). Once `applyBatch` does I/O, that's an `await`, and another request can interleave. The fix is to wrap the whole `service.create` body in an explicit DB transaction with `SERIALIZABLE` isolation, or to take row-level locks before the projection. Either way, the transactional wrapper *replaces* the event-loop guarantee — it doesn't supplement it.
-
-**Idempotency at scale.** `transactions.get(id)` becomes a DB read. For high write throughput, add a unique index on `transactions(id)` and let the DB enforce raw collisions; the service's canonical-equality check still discriminates same-payload retry (200) from divergent payload (409). The 409 conflict path stays the same; only the storage primitive underneath changes.
-
-**Multi-process / cluster.** As soon as more than one Node process is touching the same DB, the event-loop guarantee is gone entirely. Choose between pessimistic (`SELECT … FOR UPDATE` on touched accounts) and optimistic (`version` column on `accounts`, retry on `WHERE version = ?` failures) — the right answer depends on contention. Both fit behind the existing `AccountStore.applyBatch` contract; the contention model is a store-implementation choice.
-
-**Audit log.** Ledgers don't UPDATE or DELETE transactions; corrections are new offsetting transactions. So we don't need a soft-delete flag or an `updated_at` column on transactions. We *do* need an append-only `transaction_events` table or write-ahead log if regulatory audit is in scope. That's additive — new store, new write-through call, no change to the existing service shape.
-
-**What I'd NOT do prematurely.** I would not build a generic `LedgerRepository` façade, an `IUnitOfWork` interface, or a CQRS split before there's a second write path that actually needs it. The current layering — store interface, service, route — is intentionally flat. The DB migration above doesn't require any new abstractions; it requires swapping concrete classes behind interfaces that already exist. The minute the second write path appears (refunds? cross-account transfers with a different invariant set?), the abstraction will draw itself.
+**TODO - Audit log.** Ledgers don't UPDATE or DELETE transactions; corrections are new offsetting transactions. So we don't need a soft-delete flag or an `updated_at` column on transactions. We *do* need an append-only `transaction_events` table or write-ahead log if regulatory audit is in scope. That's additive — new store, new write-through call, no change to the existing service shape.
 
 **TODO — Multi-currency support.** Today every value is implicitly USD. The migration is a domain-model change with cascading effects across schema, service, and wire:
 
